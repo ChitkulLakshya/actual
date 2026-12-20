@@ -2,6 +2,7 @@
 import { v4 as uuidv4 } from 'uuid';
 
 import { logger } from '#platform/server/log';
+import { setBuffer } from '#server/budget/actions';
 import { send } from '#server/main-app';
 import { safeUnzip } from '#server/util/zip';
 import * as monthUtils from '#shared/months';
@@ -323,6 +324,50 @@ export function getBudgetNotes(
   return notes;
 }
 
+const DEFERRED_INCOME_CATEGORY = 'Category/__DeferredIncome__';
+
+/**
+ * YNAB4's "Income for next month" counts a transaction toward the month after
+ * its date. Actual imports it as ordinary income, so the matching amount is
+ * held for next month instead. Returns the total to hold for each month.
+ */
+export function getDeferredIncomeHolds(data: YNAB4.YFull): Map<string, number> {
+  const onBudgetAccounts = new Set(
+    data.accounts
+      .filter(account => !account.isTombstone && account.onBudget)
+      .map(account => account.entityId),
+  );
+
+  const holds = new Map<string, number>();
+  for (const transaction of data.transactions) {
+    if (
+      transaction.isTombstone ||
+      !onBudgetAccounts.has(transaction.accountId)
+    ) {
+      continue;
+    }
+
+    const lines = transaction.subTransactions?.length
+      ? transaction.subTransactions.filter(sub => !sub.isTombstone)
+      : [transaction];
+    const amount = lines
+      .filter(line => line.categoryId === DEFERRED_INCOME_CATEGORY)
+      .reduce((total, line) => total + amountToInteger(line.amount), 0);
+
+    if (amount !== 0) {
+      const month = monthUtils.monthFromDate(transaction.date);
+      holds.set(month, (holds.get(month) ?? 0) + amount);
+    }
+  }
+
+  for (const [month, amount] of holds) {
+    if (amount <= 0) {
+      holds.delete(month);
+    }
+  }
+  return holds;
+}
+
 async function importBudgets(
   data: YNAB4.YFull,
   entityIdMap: Map<string, string>,
@@ -373,6 +418,10 @@ async function importBudgets(
         }),
       );
       tick();
+    }
+
+    for (const [month, amount] of getDeferredIncomeHolds(data)) {
+      await setBuffer(month, amount);
     }
   } finally {
     await send('api/batch-budget-end');

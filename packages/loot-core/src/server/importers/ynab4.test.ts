@@ -1,9 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { setBuffer } from '#server/budget/actions';
 import { send } from '#server/main-app';
 import { makeChild } from '#shared/transactions';
 
-import { doImport, getBudgetNotes, importTransactions } from './ynab4';
+import {
+  doImport,
+  getBudgetNotes,
+  getDeferredIncomeHolds,
+  importTransactions,
+} from './ynab4';
 import type { MonthlyBudget, MonthlySubCategoryBudget } from './ynab4-types';
 import type * as YNAB4 from './ynab4-types';
 
@@ -11,8 +17,13 @@ vi.mock('#server/main-app', () => ({
   send: vi.fn(),
 }));
 
+vi.mock('#server/budget/actions', () => ({
+  setBuffer: vi.fn(),
+}));
+
 beforeEach(() => {
   vi.mocked(send).mockReset();
+  vi.mocked(setBuffer).mockReset();
 });
 
 describe('importTransactions', () => {
@@ -261,5 +272,133 @@ describe('getBudgetNotes', () => {
     } satisfies MonthlyBudget;
 
     expect(getBudgetNotes(budget, entityIdMap)).toEqual([]);
+  });
+});
+
+describe('getDeferredIncomeHolds', () => {
+  const data = {
+    accounts: [
+      { entityId: 'checking', onBudget: true },
+      { entityId: 'savings', onBudget: true },
+      { entityId: 'tracking', onBudget: false },
+    ],
+    transactions: [
+      // Salary meant for next month, as in the issue's reproducer.
+      {
+        entityId: 'salary',
+        accountId: 'checking',
+        categoryId: 'Category/__DeferredIncome__',
+        amount: 100000,
+        date: '2026-12-19',
+      },
+      // A split with one deferred line and one deleted deferred line.
+      {
+        entityId: 'split',
+        accountId: 'savings',
+        categoryId: 'Category/__Split__',
+        amount: 300,
+        date: '2026-12-02',
+        subTransactions: [
+          {
+            entityId: 'split-1',
+            categoryId: 'Category/__DeferredIncome__',
+            amount: 250,
+          },
+          {
+            entityId: 'split-2',
+            categoryId: 'Category/__ImmediateIncome__',
+            amount: 50,
+          },
+          {
+            entityId: 'split-3',
+            categoryId: 'Category/__DeferredIncome__',
+            amount: 999,
+            isTombstone: true,
+          },
+        ],
+      },
+      // Income for this month is not held.
+      {
+        entityId: 'bonus',
+        accountId: 'checking',
+        categoryId: 'Category/__ImmediateIncome__',
+        amount: 500,
+        date: '2026-12-20',
+      },
+      // Off-budget accounts and deleted transactions are ignored.
+      {
+        entityId: 'off-budget',
+        accountId: 'tracking',
+        categoryId: 'Category/__DeferredIncome__',
+        amount: 700,
+        date: '2026-12-21',
+      },
+      {
+        entityId: 'deleted',
+        accountId: 'checking',
+        categoryId: 'Category/__DeferredIncome__',
+        amount: 800,
+        date: '2026-12-22',
+        isTombstone: true,
+      },
+      // A month whose deferred income nets to a refund holds nothing.
+      {
+        entityId: 'refund',
+        accountId: 'checking',
+        categoryId: 'Category/__DeferredIncome__',
+        amount: -40,
+        date: '2026-11-05',
+      },
+    ],
+  } as unknown as YNAB4.YFull;
+
+  it('sums deferred income per month on budget accounts only', () => {
+    expect(getDeferredIncomeHolds(data)).toEqual(
+      new Map([['2026-12', 10025000]]),
+    );
+  });
+
+  it('holds the deferred income for next month when importing budgets', async () => {
+    vi.mocked(send).mockImplementation(async name => {
+      switch (name) {
+        case 'api/account-create':
+          return 'actual-checking';
+        case 'api/categories-get':
+          return [{ id: 'income', name: 'Income' }];
+        case 'api/accounts-get':
+          return [{ id: 'actual-checking', offbudget: false }];
+        case 'api/payees-get':
+          return [];
+        default:
+          return null;
+      }
+    });
+
+    await doImport({
+      accounts: [
+        { entityId: 'checking', accountName: 'Checking', onBudget: true },
+      ],
+      payees: [],
+      masterCategories: [],
+      monthlyBudgets: [],
+      transactions: [data.transactions[0]],
+    } as unknown as YNAB4.YFull);
+
+    // The transaction keeps its date and the Income category...
+    expect(send).toHaveBeenCalledWith(
+      'api/transactions-add',
+      expect.objectContaining({
+        transactions: [
+          expect.objectContaining({
+            category: 'income',
+            date: '2026-12-19',
+            amount: 10000000,
+          }),
+        ],
+      }),
+    );
+    // ...and the same amount is held for next month in December.
+    expect(setBuffer).toHaveBeenCalledWith('2026-12', 10000000);
+    expect(setBuffer).toHaveBeenCalledTimes(1);
   });
 });
