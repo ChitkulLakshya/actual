@@ -663,6 +663,9 @@ export async function reconcileTransactions(
   const added = [];
   const updatedPreview = [];
   const existingPayeeMap = new Map<string, string>();
+  // Split parents whose children this import clears, and the children it clears.
+  const parentsOfClearedChildren = new Set<string>();
+  const clearedChildIds = new Set<string>();
 
   const {
     payeesToCreate,
@@ -741,6 +744,11 @@ export async function reconcileTransactions(
       const dateUpdated =
         updateDates && trans.date && existing.date !== trans.date;
 
+      if (existing.parent_id && clearedUpdated && updates.cleared) {
+        parentsOfClearedChildren.add(existing.parent_id);
+        clearedChildIds.add(existing.id);
+      }
+
       if (existing.is_parent && (clearedUpdated || dateUpdated)) {
         const children = await db.all<Pick<db.DbViewTransaction, 'id'>>(
           'SELECT id FROM v_transactions WHERE parent_id = ?',
@@ -783,6 +791,30 @@ export async function reconcileTransactions(
       } else {
         added.push(finalTransaction);
       }
+    }
+  }
+
+  // A split is cleared when all of its children are. Once this import clears
+  // the last uncleared child, mark the parent cleared too.
+  for (const parentId of parentsOfClearedChildren) {
+    const parent = await db.first<
+      Pick<db.DbViewTransaction, 'id' | 'cleared' | 'reconciled'>
+    >('SELECT id, cleared, reconciled FROM v_transactions WHERE id = ?', [
+      parentId,
+    ]);
+    if (!parent || parent.cleared || parent.reconciled) {
+      continue;
+    }
+
+    const children = await db.all<Pick<db.DbViewTransaction, 'id' | 'cleared'>>(
+      'SELECT id, cleared FROM v_transactions WHERE parent_id = ?',
+      [parentId],
+    );
+    if (
+      children.length > 0 &&
+      children.every(child => child.cleared || clearedChildIds.has(child.id))
+    ) {
+      updated.push({ id: parentId, cleared: true });
     }
   }
 

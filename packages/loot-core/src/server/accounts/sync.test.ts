@@ -837,6 +837,108 @@ describe('Account sync', () => {
     ).toMatchObject({ amount: -299, parent_id: null });
   });
 
+  describe('clearing split children on import', () => {
+    async function insertUnclearedSplit(accountId: string) {
+      await db.insertTransaction({
+        id: 'split-parent',
+        account: accountId,
+        amount: -1000,
+        date: '2024-04-05',
+        is_parent: true,
+        cleared: false,
+      });
+      await db.insertTransaction({
+        id: 'split-child-1',
+        account: accountId,
+        amount: -299,
+        date: '2024-04-05',
+        is_child: true,
+        parent_id: 'split-parent',
+        cleared: false,
+      });
+      await db.insertTransaction({
+        id: 'split-child-2',
+        account: accountId,
+        amount: -701,
+        date: '2024-04-05',
+        is_child: true,
+        parent_id: 'split-parent',
+        cleared: false,
+      });
+    }
+
+    function clearedById(
+      transactions: Awaited<ReturnType<typeof getAllTransactions>>,
+    ) {
+      return Object.fromEntries(
+        transactions
+          .filter(t => t.id.startsWith('split-'))
+          .map(t => [t.id, t.cleared]),
+      );
+    }
+
+    test('marks the parent cleared once an import clears every child', async () => {
+      const { id } = await prepareDatabase();
+      await insertUnclearedSplit(id);
+
+      await reconcileTransactions(id, [
+        { date: '2024-04-06', amount: -299, payee_name: 'Shop', cleared: true },
+        { date: '2024-04-06', amount: -701, payee_name: 'Shop', cleared: true },
+      ]);
+
+      expect(clearedById(await getAllTransactions())).toEqual({
+        'split-parent': 1,
+        'split-child-1': 1,
+        'split-child-2': 1,
+      });
+    });
+
+    test('leaves the parent uncleared while a child is still uncleared', async () => {
+      const { id } = await prepareDatabase();
+      await insertUnclearedSplit(id);
+
+      await reconcileTransactions(id, [
+        { date: '2024-04-06', amount: -299, payee_name: 'Shop', cleared: true },
+      ]);
+
+      expect(clearedById(await getAllTransactions())).toEqual({
+        'split-parent': 0,
+        'split-child-1': 1,
+        'split-child-2': 0,
+      });
+    });
+
+    test('does not change anything in a preview', async () => {
+      const { id } = await prepareDatabase();
+      await insertUnclearedSplit(id);
+
+      await reconcileTransactions(
+        id,
+        [
+          {
+            date: '2024-04-06',
+            amount: -299,
+            payee_name: 'Shop',
+            cleared: true,
+          },
+          {
+            date: '2024-04-06',
+            amount: -701,
+            payee_name: 'Shop',
+            cleared: true,
+          },
+        ],
+        { isPreview: true },
+      );
+
+      expect(clearedById(await getAllTransactions())).toEqual({
+        'split-parent': 0,
+        'split-child-1': 0,
+        'split-child-2': 0,
+      });
+    });
+  });
+
   test('bank sync can fuzzy-match children of an unmatched split', async () => {
     const { id } = await prepareDatabase();
 
